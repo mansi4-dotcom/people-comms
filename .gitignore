@@ -38,3 +38,6 @@ ENV/
 # OS
 .DS_Store
 Thumbs.db
+data/
+portal_config.json
+.streamlit/secrets.toml
