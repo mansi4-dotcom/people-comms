@@ -24,15 +24,19 @@ Slack bot scopes: chat:write, users:read, users:read.email, im:write,
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import hmac
 import io
 import json
 import os
 import re
+import secrets
 import smtplib
+import socket
 import threading
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -67,6 +71,14 @@ ON_STREAMLIT_CLOUD = os.path.exists("/mount/src")
 TZ = ZoneInfo("Asia/Kolkata")
 GRAPH_API = "https://graph.facebook.com/v25.0"
 DEFAULT_ADMIN_EMAIL = "snigdha.arora@cars24.com"
+
+SAVE_SECONDS = 10             # during a send, history is saved this often (GitHub allows about 500 saves an hour)
+ROWS_PER_SAVE = 500
+RETRY_WAITS = [15, 30, 60, 120, 300, 300, 300, 300, 300]     # seconds; about 30 minutes in total
+DAILY_LIMIT_WAIT = 1800       # Gmail daily limit reached: try again every 30 minutes
+
+KEEP_DAYS = 3                 # how long this browser stays signed in and an unsent message is remembered
+MAX_ROWS = 500                # most rows shown in one table
 
 SENT, FAILED, SKIPPED = "Sent", "Failed", "Skipped"
 CHANNELS = {"slack": "💬 Slack", "email": "📧 Email", "whatsapp": "📱 WhatsApp"}
@@ -158,7 +170,8 @@ class LocalStore:
 
     kind = "local"
     label = "This computer"
-    chunk = 20     # save history after this many messages, not only at the end
+    resumable = True
+    settle = 5     # seconds to watch for another running copy before picking up an unfinished send
 
     def __init__(self, folder: Path):
         self.folder = folder
@@ -201,12 +214,31 @@ class LocalStore:
             fh.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
 
 
+    # An unfinished send is kept here so it can carry on after a restart.
+    def save_plan(self, job_id: str, data: bytes) -> None:
+        folder = self.folder / "queue"
+        folder.mkdir(exist_ok=True)
+        tmp = folder / f"{job_id}.tmp"
+        tmp.write_bytes(data)
+        os.replace(tmp, folder / f"{job_id}.gz")
+
+    def load_plans(self) -> dict[str, bytes]:
+        return {f.stem: f.read_bytes() for f in sorted((self.folder / "queue").glob("*.gz"))}
+
+    def drop_plan(self, job_id: str) -> None:
+        (self.folder / "queue" / f"{job_id}.gz").unlink(missing_ok=True)
+
+    def batch_rows(self, job_id: str) -> list[dict]:
+        return [r for r in self.read("history") if r["batch_id"] == job_id]
+
+
 class SheetStore:
     """A Google Sheet with one tab each for Categories, Settings, Admins and History."""
 
     kind = "sheet"
     label = "Google Sheet"
-    chunk = 20
+    resumable = False
+    settle = 0
 
     def __init__(self, service_account: dict, sheet_url: str):
         import gspread
@@ -293,14 +325,15 @@ class SheetStore:
 
 
 class GitHubStore:
-    """Files in a private GitHub repo. History gets one file per send.
+    """Files in a private GitHub repo. History is split into small files so saving stays fast.
 
     A copy is kept in memory, so only changed files are downloaded.
     """
 
     kind = "github"
     label = "GitHub"
-    chunk = 50     # each save is one commit, so save a little less often
+    resumable = True
+    settle = 75
 
     def __init__(self, repo: str, token: str):
         repo = re.sub(r"^https?://github\.com/|\.git$|/$", "", repo.strip())
@@ -310,6 +343,7 @@ class GitHubStore:
                         "Accept": "application/vnd.github+json"}
         self.lock = threading.RLock()
         self.files: dict[str, tuple[str, str]] = {}     # path -> (sha, text)
+        self.plans: dict[str, str] = {}                 # path -> sha of unfinished sends
         self.last_write = 0.0
         info = self._call("GET", "")
         if info.status_code == 401:
@@ -326,7 +360,7 @@ class GitHubStore:
         for wait in (2, 5, 15, 60, None):
             try:
                 resp = requests.request(method, self.api + path, headers=self.headers, timeout=30, **kwargs)
-            except requests.ConnectionError:
+            except requests.RequestException:     # no connection, or no answer in time
                 if wait is None:
                     raise
             else:
@@ -350,21 +384,25 @@ class GitHubStore:
     def _refresh(self) -> None:
         resp = self._call("GET", "/git/trees/HEAD", params={"recursive": "1"})
         if resp.status_code in (404, 409):      # brand new repo with nothing in it
-            self.files = {}
+            self.files, self.plans = {}, {}
             return
         self._check(resp)
-        shas = {f["path"]: f["sha"] for f in resp.json()["tree"]
-                if f["type"] == "blob" and f["path"].endswith(".jsonl")}
+        blobs = {f["path"]: f["sha"] for f in resp.json()["tree"] if f["type"] == "blob"}
+        self.plans = {p: sha for p, sha in blobs.items() if p.startswith("queue/")}
+        shas = {p: sha for p, sha in blobs.items() if p.endswith(".jsonl")}
         stale = [p for p, sha in shas.items() if self.files.get(p, ("",))[0] != sha]
 
         def download(path: str) -> tuple[str, tuple[str, str]]:
-            blob = self._call("GET", f"/git/blobs/{shas[path]}")
-            self._check(blob)
-            return path, (shas[path], base64.b64decode(blob.json()["content"]).decode("utf-8"))
+            return path, (shas[path], self._blob(shas[path]).decode("utf-8"))
 
         with ThreadPoolExecutor(8) as pool:
             fresh = dict(pool.map(download, stale))
         self.files = {p: fresh.get(p) or self.files[p] for p in shas}
+
+    def _blob(self, sha: str) -> bytes:
+        resp = self._call("GET", f"/git/blobs/{sha}")
+        self._check(resp)
+        return base64.b64decode(resp.json()["content"])
 
     @staticmethod
     def _parse(text: str) -> list[dict]:
@@ -397,15 +435,22 @@ class GitHubStore:
                 return
 
     def read(self, table: str) -> list[dict]:
-        with self.lock:
-            # GitHub can show the old version for a few seconds after a save, so trust our copy then.
-            if time.time() - self.last_write > 30:
-                self._refresh()
-            if table == "history":
-                paths = sorted(p for p in self.files if p.startswith("history/"))
-            else:
-                paths = [p for p in (f"{table}.jsonl",) if p in self.files]
-            return [row for p in paths for row in self._parse(self.files[p][1])]
+        # If a send is saving right now, use the copy in memory instead of waiting for it.
+        if self.lock.acquire(blocking=False):
+            try:
+                # GitHub can show the old version for a few seconds after a save, so trust our copy then.
+                if time.time() - self.last_write > 30:
+                    self._refresh()
+            except (requests.RequestException, RuntimeError) as exc:
+                print(f"GitHub refresh failed, using the copy in memory: {exc}")
+            finally:
+                self.lock.release()
+        files = dict(self.files)
+        if table == "history":
+            paths = sorted(p for p in files if p.startswith("history/"))
+        else:
+            paths = [p for p in (f"{table}.jsonl",) if p in files]
+        return [row for p in paths for row in self._parse(files[p][1])]
 
     def upsert(self, table: str, rows: list[dict]) -> None:
         key = TABLES[table][0]
@@ -423,10 +468,65 @@ class GitHubStore:
                    lambda text: self._dump([r for r in self._parse(text) if r[key] != key_value]))
 
     def append(self, table: str, rows: list[dict]) -> None:
-        new = self._dump(rows)
-        # The endswith check stops a retried save from adding the same rows twice.
-        self._save(f"{table}/{rows[0]['batch_id']}.jsonl",
-                   lambda text: text if text.endswith(new) else text + new)
+        lines = [self._dump([r]) for r in rows]
+
+        def change(text: str) -> str:
+            # If an earlier save went through but its reply was lost, its rows are already at the end.
+            for k in range(len(lines), 0, -1):
+                if text.endswith("".join(lines[:k])):
+                    return text + "".join(lines[k:])
+            return text + "".join(lines)
+
+        with self.lock:
+            prefix = f"{table}/{rows[0]['batch_id']}-"
+            part = max(1, sum(p.startswith(prefix) for p in self.files))
+            current = self.files.get(f"{prefix}{part:03d}.jsonl", ("", ""))[1]
+            if current and current.count("\n") + len(rows) > ROWS_PER_SAVE:
+                part += 1
+            self._save(f"{prefix}{part:03d}.jsonl", change)
+
+    def save_plan(self, job_id: str, data: bytes) -> None:
+        path = f"queue/{job_id}.gz"
+        with self.lock:
+            for attempt in range(5):
+                resp = self._call("PUT", f"/contents/{path}", json={
+                    "message": f"Start {job_id}", "content": base64.b64encode(data).decode("ascii")})
+                if resp.status_code in (409, 422) and attempt < 4:
+                    time.sleep(1 + attempt)
+                    self._refresh()
+                    if path in self.plans:      # it did get saved, only the reply was lost
+                        return
+                    continue
+                self._check(resp)
+                self.plans[path] = resp.json()["content"]["sha"]
+                return
+
+    def load_plans(self) -> dict[str, bytes]:
+        with self.lock:
+            self._refresh()
+            return {Path(p).stem: self._blob(sha) for p, sha in sorted(self.plans.items())}
+
+    def drop_plan(self, job_id: str) -> None:
+        path = f"queue/{job_id}.gz"
+        with self.lock:
+            for attempt in range(5):
+                if path not in self.plans:
+                    return
+                resp = self._call("DELETE", f"/contents/{path}",
+                                  json={"message": f"Finish {job_id}", "sha": self.plans[path]})
+                if resp.status_code in (404, 409, 422) and attempt < 4:
+                    time.sleep(1 + attempt)
+                    self._refresh()
+                    continue
+                self._check(resp)
+                self.plans.pop(path, None)
+                return
+
+    def batch_rows(self, job_id: str) -> list[dict]:
+        with self.lock:
+            self._refresh()
+            files = dict(self.files)
+        return [row for p in sorted(files) if p.startswith(f"history/{job_id}") for row in self._parse(files[p][1])]
 
 
 def get_secret(key: str, fallback=""):
@@ -492,6 +592,12 @@ def read_table(table: str) -> list[dict]:
     return get_store().read(table)
 
 
+@st.cache_resource(ttl=60, max_entries=1, show_spinner=False)
+def history_frame() -> pd.DataFrame:
+    """All history. One shared copy to save memory, so never change it in place."""
+    return pd.DataFrame(get_store().read("history"), columns=TABLES["history"][1])
+
+
 def upsert(table: str, *rows: dict) -> None:
     get_store().upsert(table, list(rows))
     read_table.clear(table)
@@ -537,11 +643,13 @@ def save_credentials(values: dict) -> None:
 # ═══════════════════════════════════════════════════════════════════════════
 
 class SendError(Exception):
-    """fatal=True means every other message on this channel would fail too."""
+    """fatal: every other message on this channel would fail too.
+    retry: a passing problem (no internet, too many requests). Nothing was sent, so it is safe to try again.
+    daily_limit: the mail account has used up its quota for now."""
 
-    def __init__(self, message: str, fatal: bool = False):
+    def __init__(self, message: str, fatal: bool = False, retry: bool = False, daily_limit: bool = False):
         super().__init__(message)
-        self.fatal = fatal
+        self.fatal, self.retry, self.daily_limit = fatal, retry or daily_limit, daily_limit
 
 
 class Sender:
@@ -550,11 +658,13 @@ class Sender:
     SLACK_FATAL = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired",
                    "missing_scope"}
     WA_FATAL = {190, 10, 200}   # expired token, missing permission
+    WA_BUSY = {4, 80007, 130429, 131048, 131056}
 
     def __init__(self, settings: dict, attachment: tuple[str, bytes] | None = None):
         self.s = settings
         self.attachment = attachment
         self._slack = None
+        self._slack_ids: dict[str, str] = {}     # email -> Slack user id
         self._smtp: smtplib.SMTP | None = None
 
     def send(self, channel: str, recipient: str, message: str, subject: str = "") -> None:
@@ -571,7 +681,7 @@ class Sender:
                 pass
             self._smtp = None
 
-    def _send_slack(self, email: str, message: str) -> None:
+    def _slack_client(self) -> WebClient:
         if not _SLACK_SDK:
             raise SendError("slack-sdk is not installed", fatal=True)
         if not self.s.get("slackToken"):
@@ -580,18 +690,52 @@ class Sender:
             # Waits and retries when Slack says "too many requests"
             self._slack = WebClient(token=self.s["slackToken"], timeout=30)
             self._slack.retry_handlers.append(RateLimitErrorRetryHandler(max_retry_count=5))
+        return self._slack
+
+    def load_slack_people(self) -> None:
+        """For big sends: get everyone's Slack id in one go. Asking one by one is limited to about 50 a minute."""
         try:
-            user_id = self._slack.users_lookupByEmail(email=email)["user"]["id"]
-            channel_id = self._slack.conversations_open(users=user_id)["channel"]["id"]
+            for page in self._slack_client().users_list(limit=200):
+                for u in page["members"]:
+                    email = (u.get("profile") or {}).get("email")
+                    if email and not u.get("deleted"):
+                        self._slack_ids[email.lower()] = u["id"]
+        except Exception as exc:      # not essential: anyone missing is looked up one by one
+            print(f"Could not load the full Slack list: {type(exc).__name__}: {exc}", flush=True)
+
+    def _send_slack(self, email: str, message: str) -> None:
+        client = self._slack_client()
+        posting = False
+        try:
+            user_id = self._slack_ids.get(email.lower())
+            if not user_id:
+                user_id = client.users_lookupByEmail(email=email)["user"]["id"]
             if self.attachment:
-                self._slack.files_upload_v2(channel=channel_id, filename=self.attachment[0],
-                                            file=io.BytesIO(self.attachment[1]), initial_comment=message)
-            else:
-                self._slack.chat_postMessage(channel=channel_id, text=message)
+                channel_id = client.conversations_open(users=user_id)["channel"]["id"]
+                posting = True
+                client.files_upload_v2(channel=channel_id, filename=self.attachment[0],
+                                       file=io.BytesIO(self.attachment[1]), initial_comment=message)
+                return
+            try:
+                posting = True
+                client.chat_postMessage(channel=user_id, text=message)     # Slack opens the DM by itself
+            except SlackApiError as exc:
+                if exc.response.get("error") != "channel_not_found":
+                    raise
+                channel_id = client.conversations_open(users=user_id)["channel"]["id"]
+                client.chat_postMessage(channel=channel_id, text=message)
         except SlackApiError as exc:
             err = exc.response.get("error", str(exc))
-            friendly = {"users_not_found": "No Slack account with this email"}.get(err, err)
-            raise SendError(friendly, fatal=err in self.SLACK_FATAL) from exc
+            friendly = {"users_not_found": "No Slack account with this email",
+                        "ratelimited": "Slack asked us to slow down"}.get(err, err)
+            raise SendError(friendly, fatal=err in self.SLACK_FATAL,
+                            retry=err in ("ratelimited", "service_unavailable")) from exc
+        except OSError as exc:        # network trouble
+            reason = getattr(exc, "reason", exc)
+            never_left = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+            if posting and not never_left:
+                raise SendError("No answer from Slack. It may or may not have arrived") from exc
+            raise SendError("Cannot reach Slack", retry=True) from exc
 
     def _login_smtp(self) -> smtplib.SMTP:
         srv = smtplib.SMTP(self.s["smtpHost"], int(self.s["smtpPort"]), timeout=20)
@@ -625,24 +769,48 @@ class Sender:
                     self.close()
             if self._smtp is None:
                 self._smtp = self._login_smtp()
-            self._smtp.send_message(msg)
         except smtplib.SMTPAuthenticationError as exc:
+            if exc.smtp_code < 500:
+                raise SendError("The mail server asked us to slow down", retry=True) from exc
             raise SendError("Email login failed. Check the address and app password", fatal=True) from exc
+        except (smtplib.SMTPException, OSError) as exc:
+            raise SendError("Cannot reach the mail server", retry=True) from exc
+        try:
+            self._smtp.send_message(msg)
+        except smtplib.SMTPServerDisconnected as exc:
+            self.close()
+            raise SendError("Mail server disconnected. It may or may not have arrived") from exc
+        except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused) as exc:
+            self.close()
+            if isinstance(exc, smtplib.SMTPRecipientsRefused):
+                code, text = next(iter(exc.recipients.values()))
+            else:
+                code, text = exc.smtp_code, exc.smtp_error
+            text = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
+            if "5.4.5" in text or "sending limit" in text.lower():
+                raise SendError("Gmail's daily sending limit is reached", daily_limit=True) from exc
+            raise SendError(f"{code} {text}", retry=400 <= code < 500) from exc
 
     def _send_whatsapp(self, phone: str, message: str) -> None:
         if not self.s.get("waToken") or not self.s.get("waPhoneId"):
             raise SendError("WhatsApp credentials not configured", fatal=True)
-        resp = requests.post(
-            f"{GRAPH_API}/{self.s['waPhoneId']}/messages",
-            headers={"Authorization": f"Bearer {self.s['waToken']}"},
-            json={"messaging_product": "whatsapp", "to": phone, "type": "text", "text": {"body": message}},
-            timeout=20,
-        )
+        try:
+            resp = requests.post(
+                f"{GRAPH_API}/{self.s['waPhoneId']}/messages",
+                headers={"Authorization": f"Bearer {self.s['waToken']}"},
+                json={"messaging_product": "whatsapp", "to": phone, "type": "text", "text": {"body": message}},
+                timeout=20,
+            )
+        except requests.ConnectionError as exc:
+            if "aborted" in str(exc).lower():
+                raise SendError("No answer from WhatsApp. It may or may not have arrived") from exc
+            raise SendError("Cannot reach WhatsApp", retry=True) from exc
         data = resp.json()
         if resp.ok and data.get("messages"):
             return
         err = data.get("error", {})
-        raise SendError(err.get("message", str(data)), fatal=err.get("code") in self.WA_FATAL)
+        raise SendError(err.get("message", str(data)), fatal=err.get("code") in self.WA_FATAL,
+                        retry=resp.status_code == 429 or err.get("code") in self.WA_BUSY)
 
 
 def dedupe_key(channel, recipient, message, subject, attachment) -> tuple:
@@ -651,82 +819,347 @@ def dedupe_key(channel, recipient, message, subject, attachment) -> tuple:
             "" if channel == "whatsapp" else str(attachment))
 
 
-def already_sent_keys() -> set[tuple]:
-    read_table.clear("history")   # always check the latest history
-    return {dedupe_key(h["channel"], h["recipient"], h["message"], h["subject"], h["attachment"])
-            for h in read_table("history") if h["status"] == SENT}
+class SendJob:
+    """One send. It lives on the server, so it does not depend on any browser tab."""
+
+    WAITING, SENDING, DONE, STOPPED, ERROR = "waiting", "sending", "done", "stopped", "error"
+
+    def __init__(self, category: str, sent_by: str, total: int, job_id: str = ""):
+        self.id = job_id or now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+        self.category, self.sent_by, self.total = category, sent_by, total
+        self.state = self.WAITING
+        self.resumed = bool(job_id)
+        self.results: list[dict] = []          # short rows, without the message, to save memory
+        self.counts = {SENT: 0, FAILED: 0, SKIPPED: 0}
+        self.unsaved: list[dict] = []          # full rows not in history yet
+        self.save_lock = threading.Lock()
+        self.saves = 0                         # goes up each time history is saved
+        self.note = ""                         # what it is waiting for, if anything
+        self.error = ""
+        self.history_error = ""
+        self.started = self.finished = 0.0
+        self.done_before = 0                   # results that came from before a restart
+        self.stop = threading.Event()
+
+    @property
+    def active(self) -> bool:
+        return self.state in (self.WAITING, self.SENDING)
+
+    @property
+    def tally(self) -> str:
+        return ", ".join(f"{self.counts[k]:,} {k.lower()}" for k in (SENT, FAILED, SKIPPED))
+
+    def add(self, row: dict) -> None:
+        self.results.append({k: row[k] for k in ("name", "channel", "recipient", "status", "detail", "sent_at")})
+        self.counts[row["status"]] += 1
+
+    def save_history(self, store) -> bool:
+        """Save what is waiting. Returns True when nothing is left."""
+        with self.save_lock:
+            rows = self.unsaved[:ROWS_PER_SAVE]
+            if rows:
+                try:
+                    store.append("history", rows)
+                    del self.unsaved[:len(rows)]
+                    self.saves += 1
+                    self.history_error = ""
+                except Exception as exc:       # the rows stay in the list for the next try
+                    self.history_error = f"{type(exc).__name__}: {exc}"
+            return not self.unsaved
 
 
-def run_batch(jobs: list[dict], category: str, sent_by: str,
-              attachment: tuple[str, bytes] | None, skip_repeats: bool) -> list[dict]:
-    """Send every job and save history as we go, so a closed tab does not lose the record.
+def journal_file(job_id: str) -> Path:
+    """Each result is also written here at once, so a crash loses at most the message being sent."""
+    return DATA_DIR / "journal" / f"{job_id}.jsonl"
 
-    job = {name, channel, recipient, message, subject, skip}
+
+def read_journal(job_id: str) -> list[dict]:
+    rows = []
+    if journal_file(job_id).exists():
+        for line in journal_file(job_id).read_text(encoding="utf-8").split("\n"):
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                break          # empty last line, or one cut off by a crash
+    return rows
+
+
+class SendManager:
+    """Runs sends in the background, one at a time. Extra ones wait for their turn.
+
+    Every send is written to storage before it starts and removed when it ends. If the app
+    restarts in between, resume_all() picks it up from the last message.
     """
-    batch_id = now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
-    att_name = attachment[0] if attachment else ""
-    seen = already_sent_keys() if skip_repeats else set()
-    sender = Sender(get_settings(), attachment)
-    store = get_store()
-    dead: dict[str, str] = {}      # channel -> error that makes the rest pointless
-    results: list[dict] = []
-    unsaved: list[dict] = []
-    history_error = ""
-    bar = st.progress(0.0, text="Sending…")
 
-    def flush() -> None:
-        nonlocal history_error
-        if not unsaved:
-            return
+    HOST = "cloud" if ON_STREAMLIT_CLOUD else "local"
+
+    def __init__(self):
+        self.turn = threading.Lock()
+        self.jobs: list[SendJob] = []
+        self.checking = False      # looking for sends that a restart interrupted
+
+    @property
+    def busy(self) -> bool:
+        return self.checking or any(j.active for j in self.jobs)
+
+    def _launch(self, job: SendJob, *args) -> None:
+        self.jobs = [j for j in self.jobs if j.active] + [j for j in self.jobs if not j.active][-4:] + [job]
+        self.jobs.sort(key=lambda j: j.id)
+        threading.Thread(target=self._run, args=(job, *args), daemon=True, name=f"send-{job.id}").start()
+
+    def start(self, items: list[dict], category: str, sent_by: str, settings: dict, store,
+              attachment: tuple[str, bytes] | None, skip_repeats: bool) -> SendJob:
+        # Email last: it is the slowest and has a daily limit.
+        order = {"slack": 0, "whatsapp": 1, "email": 2}
+        items = sorted(({k: i.get(k, "") for k in ("name", "channel", "recipient", "message", "subject", "skip")}
+                        for i in items), key=lambda i: order[i["channel"]])
+        job = SendJob(category, sent_by, len(items))
+        self._launch(job, items, settings, store, attachment, skip_repeats)
+        return job
+
+    # ── carry on after a restart ───────────────────────────────────────────
+    def resume_all(self, settings: dict, store) -> None:
+        if store.resumable:
+            self.checking = True
+            threading.Thread(target=self._resume_all, args=(settings, store), daemon=True).start()
+
+    def _resume_all(self, settings: dict, store) -> None:
         try:
-            store.append("history", unsaved)
-            unsaved.clear()
-            history_error = ""
-        except Exception as exc:   # keep sending; the rows are tried again on the next flush
-            history_error = str(exc)
+            self._find_unfinished(settings, store)
+        finally:
+            self.checking = False
+
+    def _find_unfinished(self, settings: dict, store) -> None:
+        plans = {}
+        for _ in range(20):
+            try:
+                plans = store.load_plans()
+                break
+            except Exception as exc:
+                print(f"Could not check for unfinished sends, trying again: {exc}", flush=True)
+                time.sleep(30)
+        running = {t.name for t in threading.enumerate()} | {f"send-{j.id}" for j in self.jobs}
+        for job_id, data in plans.items():
+            if f"send-{job_id}" in running:
+                continue
+            try:
+                plan = json.loads(gzip.decompress(data))
+                if plan["host"] != self.HOST:      # belongs to the other copy (Codespaces or live app)
+                    continue
+                att = plan["attachment"]
+                job = SendJob(plan["category"], plan["sent_by"], len(plan["items"]), job_id)
+                self._launch(job, plan["items"], settings, store,
+                             (att[0], base64.b64decode(att[1])) if att else None, plan["skip_repeats"])
+            except Exception:
+                traceback.print_exc()
+
+    def _save_plan(self, job, items, store, attachment, skip_repeats) -> None:
+        plan = {"host": self.HOST, "category": job.category, "sent_by": job.sent_by,
+                "skip_repeats": skip_repeats, "items": items,
+                "attachment": [attachment[0], base64.b64encode(attachment[1]).decode()] if attachment else None}
+        try:
+            store.save_plan(job.id, gzip.compress(json.dumps(plan, ensure_ascii=False).encode("utf-8")))
+        except Exception as exc:
+            print(f"Could not store the send for later: {exc}", flush=True)
+
+    def _load_progress(self, job: SendJob, store) -> None:
+        """Find out how far the send got before the restart."""
+        job.note = "The app restarted. Checking where this send had reached."
+        saved = store.batch_rows(job.id)
+        while not job.stop.wait(store.settle):     # make sure no other copy is still sending it
+            again = store.batch_rows(job.id)
+            if len(again) == len(saved):
+                break
+            saved = again
+        journal = read_journal(job.id)
+        for row in saved + journal[len(saved):]:
+            job.add(row)
+        job.unsaved = journal[len(saved):]
+        job.done_before = len(job.results)
+        job.note = ""
+
+    # ── the background thread. No st.* calls in here ───────────────────────
+    def _run(self, job: SendJob, items, settings, store, attachment, skip_repeats) -> None:
+        over = threading.Event()
+        threading.Thread(target=self._housekeeping, args=(job, store, over), daemon=True).start()
+        ready = not job.resumed
+        if ready and store.resumable:
+            self._save_plan(job, items, store, attachment, skip_repeats)
+        with self.turn:
+            job.started = time.time()
+            for attempt in range(20):
+                try:
+                    if not ready:
+                        job.results.clear()
+                        job.counts = dict.fromkeys(job.counts, 0)
+                        self._load_progress(job, store)
+                        ready = True
+                    if not job.stop.is_set():
+                        job.state = job.SENDING
+                        send_all(job, items, settings, store, attachment, skip_repeats, self.turn)
+                    job.error = ""
+                    break
+                except Exception as exc:
+                    traceback.print_exc()
+                    job.error = f"{type(exc).__name__}: {exc}"
+                    job.note = f"Hit a problem, trying again in 30 seconds. ({job.error})"
+                    job.stop.wait(30)
+        job.note = "Saving the last results to History."
+        all_saved = False
+        for wait in (2, 5, 15, 30, 60, 60, 60, 60):
+            while job.unsaved and job.save_history(store) is False and not job.history_error:
+                pass
+            all_saved = not job.unsaved
+            if all_saved:
+                break
+            time.sleep(wait)
+        over.set()
+        job.note = ""
+        complete = len(job.results) >= job.total
+        job.finished = time.time()
+        job.state = job.DONE if complete else job.STOPPED if job.stop.is_set() else job.ERROR
+        if all_saved and store.resumable and job.state != job.ERROR:
+            try:
+                store.drop_plan(job.id)
+                journal_file(job.id).unlink(missing_ok=True)
+            except Exception as exc:
+                print(f"Could not clean up after the send: {exc}", flush=True)
+        self._log(job)
+        self._tell_sender(job, settings)
+
+    @staticmethod
+    def _log(job: SendJob) -> None:
+        # Shows in the terminal or app logs. In Codespaces this output also keeps the machine awake.
+        print(f"[{stamp()}] {job.category}: {len(job.results)} of {job.total} ({job.tally}) "
+              f"{job.state} {job.note}", flush=True)
+
+    def _housekeeping(self, job: SendJob, store, over: threading.Event) -> None:
+        """Save history on the side, so a slow save never holds up the sending."""
+        logged = 0.0
+        while not over.wait(SAVE_SECONDS):
+            job.save_history(store)
+            if time.time() - logged > 60:
+                logged = time.time()
+                self._log(job)
+
+    @staticmethod
+    def _tell_sender(job: SendJob, settings: dict) -> None:
+        """Slack the person who started a big send, so they do not have to keep checking."""
+        if job.total < 50 or not job.sent_by or not settings.get("slackToken") or job.stop.is_set():
+            return
+        how = "finished" if job.state == job.DONE else "could not finish"
+        try:
+            Sender(settings).send("slack", job.sent_by, f"Your send \"{job.category}\" {how}: {job.tally}. "
+                                  "Details are in History in the People & Culture app.")
+        except Exception as exc:
+            print(f"Could not tell the sender: {exc}", flush=True)
+
+
+def send_all(job: SendJob, items: list[dict], settings: dict, store, attachment: tuple[str, bytes] | None,
+             skip_repeats: bool, turn: threading.Lock) -> None:
+    """Send everything from where the job stands now.
+
+    item = {name, channel, recipient, message, subject, skip}
+    """
+    att_name = attachment[0] if attachment else ""
+
+    def already_sent() -> set[tuple]:
+        if not skip_repeats:
+            return set()
+        rows = store.read("history") + job.unsaved
+        return {dedupe_key(h["channel"], h["recipient"], h["message"], h["subject"], h["attachment"])
+                for h in rows if h["status"] == SENT}
+
+    seen = already_sent()
+    sender = Sender(settings, attachment)
+    todo = items[len(job.results):]
+    if sum(i["channel"] == "slack" and not i["skip"] for i in todo) > 100:
+        job.note = "Getting the Slack user list. This takes a minute or two."
+        sender.load_slack_people()
+        job.note = ""
+    dead: dict[str, str] = {}      # channel -> error that makes the rest pointless
+    journal_file(job.id).parent.mkdir(parents=True, exist_ok=True)
+
+    def attempt(item: dict, key: tuple) -> tuple[str, str] | None:
+        """Send one message, waiting out passing problems. None = the person pressed Stop."""
+        nonlocal seen
+        waits = iter(RETRY_WAITS)
+        while True:
+            if job.stop.is_set():
+                return None
+            if skip_repeats and key in seen:
+                return SKIPPED, "Already received this exact message"
+            try:
+                sender.send(item["channel"], item["recipient"], item["message"], item["subject"])
+                return SENT, ""
+            except SendError as exc:
+                if exc.daily_limit:
+                    job.note = f"Paused: {exc}. It will carry on by itself when Gmail allows more."
+                    turn.release()             # let other sends go ahead meanwhile
+                    try:
+                        job.stop.wait(DAILY_LIMIT_WAIT)
+                    finally:
+                        turn.acquire()
+                    seen |= already_sent()
+                    job.note = ""
+                    continue
+                wait = next(waits, None) if exc.retry else None
+                if wait is None:
+                    if exc.fatal:
+                        dead[item["channel"]] = str(exc)
+                    return FAILED, str(exc)
+                job.note = f"Paused: {exc}. Trying again in {wait} seconds."
+                job.stop.wait(wait)
+                job.note = ""
+            except Exception as exc:
+                return FAILED, f"{type(exc).__name__}: {exc}"
 
     try:
-        for i, job in enumerate(jobs, start=1):
-            ch, to = job["channel"], job["recipient"]
-            key = dedupe_key(ch, to, job["message"], job["subject"], att_name)
-            if job.get("skip"):
-                status, detail = SKIPPED, job["skip"]
-            elif skip_repeats and key in seen:
-                status, detail = SKIPPED, "Already received this exact message"
-            elif ch in dead:
-                status, detail = FAILED, dead[ch]
-            else:
-                try:
-                    sender.send(ch, to, job["message"], job["subject"])
-                    status, detail = SENT, ""
+        with open(journal_file(job.id), "a", encoding="utf-8") as journal:
+            for item in todo:
+                if job.stop.is_set():
+                    break
+                ch, to = item["channel"], item["recipient"]
+                key = dedupe_key(ch, to, item["message"], item["subject"], att_name)
+                if item["skip"]:
+                    outcome = SKIPPED, item["skip"]
+                elif ch in dead:
+                    outcome = FAILED, dead[ch]
+                else:
+                    outcome = attempt(item, key)
+                    if outcome is None:
+                        break
+                status, detail = outcome
+                if status == SENT:
                     seen.add(key)
-                except SendError as exc:
-                    status, detail = FAILED, str(exc)
-                    if exc.fatal:
-                        dead[ch] = str(exc)
-                except Exception as exc:
-                    status, detail = FAILED, f"{type(exc).__name__}: {exc}"
-            row = {
-                "sent_at": stamp(), "batch_id": batch_id, "category": category, "channel": ch,
-                "name": job["name"], "recipient": to, "status": status, "detail": detail[:500],
-                "subject": job["subject"] if ch == "email" else "",
-                "attachment": "" if ch == "whatsapp" else att_name,
-                "sent_by": sent_by, "message": job["message"],
-            }
-            results.append(row)
-            unsaved.append(row)
-            if len(unsaved) >= store.chunk:
-                flush()
-            bar.progress(i / len(jobs), text=f"Sending… {i}/{len(jobs)}. Keep this tab open.")
+                row = {
+                    "sent_at": stamp(), "batch_id": job.id, "category": job.category, "channel": ch,
+                    "name": item["name"], "recipient": to, "status": status, "detail": detail[:500],
+                    "subject": item["subject"] if ch == "email" else "",
+                    "attachment": "" if ch == "whatsapp" else att_name,
+                    "sent_by": job.sent_by, "message": item["message"],
+                }
+                try:
+                    journal.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    journal.flush()
+                except OSError as exc:         # disk full: history still gets it
+                    print(f"Journal: {exc}", flush=True)
+                job.unsaved.append(row)
+                job.add(row)
     finally:
-        flush()
         sender.close()
-        read_table.clear("history")
 
-    bar.empty()
-    st.session_state["last_results"] = results
-    st.session_state["last_history_error"] = history_error
-    return results
+
+@st.cache_resource(show_spinner=False)
+def get_manager() -> SendManager:
+    manager = SendManager()
+    manager.resume_all(get_settings(), get_store())
+    return manager
+
+
+def start_send(items: list[dict], category: str, attachment: tuple[str, bytes] | None,
+               skip_repeats: bool) -> None:
+    get_manager().start(items, category, current_user(), get_settings(), get_store(), attachment, skip_repeats)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -754,17 +1187,16 @@ def auto_detect_column(cols: list[str], field: str) -> str | None:
     return None
 
 
-def read_employee_file(uploaded) -> pd.DataFrame:
+def read_employee_file(name: str, data: bytes) -> pd.DataFrame:
     """Read everything as text so phone numbers and employee codes stay as they are."""
     opts = {"dtype": str, "keep_default_na": False}
-    if uploaded.name.lower().endswith(".csv"):
+    if name.lower().endswith(".csv"):
         try:
-            df = pd.read_csv(uploaded, encoding="utf-8-sig", **opts)
+            df = pd.read_csv(io.BytesIO(data), encoding="utf-8-sig", **opts)
         except UnicodeDecodeError:
-            uploaded.seek(0)
-            df = pd.read_csv(uploaded, encoding="cp1252", **opts)
+            df = pd.read_csv(io.BytesIO(data), encoding="cp1252", **opts)
     else:
-        df = pd.read_excel(uploaded, **opts)
+        df = pd.read_excel(io.BytesIO(data), **opts)
     df.columns = [str(c).strip() for c in df.columns]
     df = df.fillna("").astype(str)
     for i in range(df.shape[1]):
@@ -803,30 +1235,99 @@ def current_user() -> str:
     return st.session_state.get("user_email", "")
 
 
-def status_counts(rows: list[dict]) -> dict[str, int]:
-    return {s: sum(r["status"] == s for r in rows) for s in (SENT, FAILED, SKIPPED)}
+def keep(key: str, default) -> str:
+    """Give a widget a starting value and remember it when the person switches pages."""
+    st.session_state.setdefault(key, default)
+    return key
 
 
-def show_last_results() -> None:
-    results = st.session_state.get("last_results")
-    if not results:
-        return
-    n = status_counts(results)
-    text = f"Last send: {n[SENT]} sent, {n[FAILED]} failed, {n[SKIPPED]} skipped."
-    (st.success if not n[FAILED] else st.warning)(text)
-    if st.session_state.get("last_history_error"):
-        st.error("Messages went out but some could not be saved to History. Download the results now. "
-                 f"({st.session_state['last_history_error']})")
-    df = pd.DataFrame(results)
-    with st.expander("See results", expanded=bool(n[FAILED])):
-        st.dataframe(df[["name", "channel", "recipient", "status", "detail"]], width="stretch", hide_index=True)
-        c1, c2 = st.columns(2)
-        c1.download_button("⬇️ Download results", df.to_csv(index=False).encode("utf-8-sig"),
-                           f"send_results_{results[0]['batch_id']}.csv", "text/csv", width="stretch",
-                           key="dl_last")
-        if c2.button("Clear", width="stretch", key="clear_last"):
-            st.session_state.pop("last_results")
+def kept_upload(label: str, slot: str, types: list[str]) -> dict | None:
+    """A file uploader that remembers its file when the person switches pages."""
+    saved = st.session_state.get(f"file_{slot}")
+    if saved:
+        c1, c2 = st.columns([4, 1], vertical_alignment="center")
+        c1.markdown(f"📄 **{saved['name']}** ({len(saved['data']) / 1024:.1f} KB)")
+        if c2.button("Remove", key=f"remove_{slot}", width="stretch"):
+            del st.session_state[f"file_{slot}"]
+            save_draft()
             st.rerun()
+        return saved
+    up = st.file_uploader(label, type=types, key=f"upload_{slot}")
+    if up:
+        st.session_state[f"file_{slot}"] = {"name": up.name, "data": up.getvalue(), "id": uuid.uuid4().hex[:8]}
+        save_draft()
+        st.rerun()
+    return None
+
+
+def time_left(job: SendJob) -> str:
+    done = len(job.results) - job.done_before
+    if done < 20 or job.note:
+        return ""
+    mins = (time.time() - job.started) / done * (job.total - len(job.results)) / 60
+    return f" About {mins / 60:.1f} hours left." if mins > 90 else f" About {max(1, round(mins))} min left."
+
+
+def show_job(job: SendJob) -> None:
+    done = len(job.results)
+    left = job.total - done
+    with st.container(border=True):
+        c1, c2 = st.columns([5, 1], vertical_alignment="center")
+        if job.active:
+            if job.state == job.WAITING and not job.note:
+                c1.markdown(f"⏳ **{job.category}** is waiting for the send before it to finish.")
+            else:
+                c1.markdown(f"🚀 **Sending {job.category}:** {done:,} of {job.total:,}")
+            if job.stop.is_set():
+                c2.caption("Stopping…")
+            elif c2.button("⏹️ Stop", key=f"stop_{job.id}", width="stretch"):
+                job.stop.set()
+                st.rerun(scope="fragment")
+            st.progress(min(1.0, done / job.total), text=f"{job.tally}.{time_left(job)}")
+            if job.note:
+                st.warning(job.note, icon="⏸️")
+            if job.resumed:
+                st.caption("The app restarted during this send, so it picked up from where it had reached.")
+            st.caption("This runs on its own. You can switch pages or close this tab.")
+        else:
+            if job.state == job.DONE:
+                (c1.warning if job.counts[FAILED] else c1.success)(f"**{job.category}** finished: {job.tally}.")
+            elif job.state == job.STOPPED:
+                c1.warning(f"**{job.category}** was stopped with the Stop button: {job.tally}, {left:,} not "
+                           "attempted. Send the same list again to reach the rest.")
+            else:
+                c1.error(f"**{job.category}** could not finish: {job.tally}, {left:,} not attempted. {job.error}")
+            if c2.button("Hide", key=f"hide_{job.id}", width="stretch"):
+                st.session_state.setdefault("hidden_jobs", set()).add(job.id)
+                st.rerun(scope="fragment")
+        if job.history_error:
+            st.error("Some results are not saved to History yet. "
+                     + ("Trying again. " if job.active else "Download them below. ") + job.history_error)
+        if done and st.toggle("Show each person", key=f"show_{job.id}"):
+            st.dataframe(pd.DataFrame(job.results[:-201:-1]), width="stretch", hide_index=True, height=280)
+            if done > 200:
+                st.caption("Showing the latest 200. The full list is in History.")
+            if not job.active:
+                st.download_button(
+                    "⬇️ Download results", lambda: pd.DataFrame(job.results).to_csv(index=False).encode("utf-8-sig"),
+                    f"send_results_{job.id}.csv", "text/csv", key=f"dl_{job.id}")
+
+
+def show_sends() -> None:
+    """Live status of sends, at the top of every page. Refreshes itself every 2 seconds."""
+    manager = get_manager()
+    was_active = manager.busy
+
+    def panel() -> None:
+        jobs = list(manager.jobs)
+        if was_active and not manager.busy:
+            st.rerun()          # finished: refresh the page once and stop polling
+        hidden = st.session_state.get("hidden_jobs", set())
+        for job in reversed(jobs):
+            if job.active or (job.id not in hidden and time.time() - job.finished < 12 * 3600):
+                show_job(job)
+
+    st.fragment(panel, run_every=2 if was_active else None)()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -836,7 +1337,6 @@ def show_last_results() -> None:
 def page_send() -> None:
     settings = get_settings()
     st.header("📤 Send Messages")
-    show_last_results()
 
     cats = {c["id"]: c for c in read_table("categories")}
     if not cats:
@@ -846,7 +1346,10 @@ def page_send() -> None:
     col_cat, col_chan = st.columns([3, 2])
     with col_cat:
         st.subheader("Message Category")
-        cat_id = st.selectbox("Select category", list(cats), format_func=lambda i: cat_label(cats[i]))
+        if st.session_state.get("draft_cat") not in cats:
+            st.session_state["draft_cat"] = next(iter(cats))
+        cat_id = st.selectbox("Select category", list(cats), key="draft_cat",
+                              format_func=lambda i: cat_label(cats[i]))
         category = cats[cat_id]
         if category["type"] == "template" and category["template"]:
             st.markdown("**Template preview:**")
@@ -854,7 +1357,8 @@ def page_send() -> None:
             template = category["template"]
         else:
             template = st.text_area(
-                "Your message", value=category["template"], height=180, key=f"custom_{cat_id}",
+                "Your message", height=180,
+                key=keep(f"draft_custom_{cat_id}_{category['updated_at']}", category["template"]),
                 placeholder="Hi {employee_name}, …",
                 help="Any {column_name} in curly brackets is filled in for each person.",
             )
@@ -862,9 +1366,9 @@ def page_send() -> None:
     with col_chan:
         st.subheader("Channels")
         channels = [c for c, on in {
-            "slack": st.checkbox("💬 Slack", value=True),
-            "email": st.checkbox("📧 Email"),
-            "whatsapp": st.checkbox("📱 WhatsApp"),
+            "slack": st.checkbox("💬 Slack", key=keep("draft_slack", True)),
+            "email": st.checkbox("📧 Email", key=keep("draft_email", False)),
+            "whatsapp": st.checkbox("📱 WhatsApp", key=keep("draft_whatsapp", False)),
         }.items() if on]
         if "slack" in channels and not settings["slackToken"]:
             st.warning("Slack token not set. Go to ⚙️ Settings.")
@@ -890,12 +1394,14 @@ def page_send() -> None:
 
     st.divider()
     st.subheader("Employee List")
-    uploaded = st.file_uploader("Upload Excel or CSV file", type=["xlsx", "xls", "csv"], key="emp_file")
+    uploaded = kept_upload("Upload Excel or CSV file", "employees", ["xlsx", "xls", "csv"])
     if not uploaded:
         st.info("Upload an employee list to continue.")
         return
     try:
-        df = read_employee_file(uploaded)
+        if "df" not in uploaded:
+            uploaded["df"] = read_employee_file(uploaded["name"], uploaded["data"])
+        df = uploaded["df"]
     except Exception as exc:
         st.error(f"Could not read file: {exc}")
         return
@@ -930,10 +1436,9 @@ def page_send() -> None:
         auto = auto_detect_column(cols, field)
         with grid[i % len(grid)]:
             choice = st.selectbox(f"`{field}`" + ("" if field in needed else " (for history)"), options,
-                                  index=options.index(auto) if auto else 0,
-                                  key=f"map_{field}_{uploaded.file_id}")
+                                  key=keep(f"draft_map_{field}_{uploaded['id']}", auto or NONE))
             if choice == SAME:
-                typed = st.text_input(f"Value for {field}", key=f"same_{field}").strip()
+                typed = st.text_input(f"Value for {field}", key=keep(f"draft_same_{field}", "")).strip()
                 values[field] = pd.Series([typed] * len(df))
                 if not typed:
                     unmapped.append(field)
@@ -947,17 +1452,17 @@ def page_send() -> None:
 
     subject = ""
     if "email" in channels:
-        subject = st.text_input("Email subject", value=f"HR Communication | {settings['orgName']}").strip()
+        subject = st.text_input(
+            "Email subject", key=keep("draft_subject", f"HR Communication | {settings['orgName']}")).strip()
         if not subject:
             st.warning("Add an email subject.")
             return
 
     # ── Attachment ─────────────────────────────────────────────────────────
     st.subheader("📎 Attachment (optional)")
-    att_file = st.file_uploader(
-        "Sent on Slack and Email only", key="attachment_file",
-        type=["pdf", "png", "jpg", "jpeg", "gif", "doc", "docx", "xlsx", "xls", "csv", "txt", "ppt", "pptx"])
-    attachment = (att_file.name, att_file.getvalue()) if att_file else None
+    att_file = kept_upload("Sent on Slack and Email only", "attachment", [
+        "pdf", "png", "jpg", "jpeg", "gif", "doc", "docx", "xlsx", "xls", "csv", "txt", "ppt", "pptx"])
+    attachment = (att_file["name"], att_file["data"]) if att_file else None
     if attachment and "slack" in channels:
         st.caption("Slack attachments need the `files:write` bot scope.")
     if attachment and "whatsapp" in channels:
@@ -983,7 +1488,7 @@ def page_send() -> None:
     problems = [j for j in jobs if j["skip"]]
     if problems:
         with st.expander(f"⚠️ {len(problems)} will be skipped because of missing or wrong details", expanded=True):
-            st.dataframe(pd.DataFrame(problems)[["name", "channel", "recipient", "skip"]],
+            st.dataframe(pd.DataFrame(problems[:MAX_ROWS])[["name", "channel", "recipient", "skip"]],
                          width="stretch", hide_index=True)
 
     # ── Test ───────────────────────────────────────────────────────────────
@@ -1007,19 +1512,24 @@ def page_send() -> None:
     # ── Send ───────────────────────────────────────────────────────────────
     st.divider()
     skip_repeats = st.checkbox(
-        "Skip anyone who already received this exact message", value=True,
-        help="Uses History. If a send stops halfway, upload the same file again and only the rest will go out.")
+        "Skip anyone who already received this exact message", key=keep("draft_skip", True),
+        help="Uses History. If a send stops halfway, send the same list again and only the rest will go out.")
     count = len(jobs) - len(problems)
     # The tick belongs to this exact message, list and set of channels. Any change clears it.
     fingerprint = hashlib.md5(repr((
         st.session_state.get("send_no", 0), attachment and attachment[0],
         [(j["channel"], j["recipient"], j["message"], j["subject"]) for j in jobs])).encode()).hexdigest()
+    emails = sum(j["channel"] == "email" and not j["skip"] for j in jobs)
+    if emails > 1500:
+        st.info(f"This has {emails:,} emails. Google Workspace allows about 2,000 a day from one account, so the "
+                "app will pause at the limit and carry on by itself when Gmail allows more.")
     confirmed = st.checkbox(
         f"I have checked the preview. Send up to {count} messages on "
         f"{', '.join(CHANNELS[c] for c in channels)}.", key=f"confirm_{fingerprint}")
     if st.button("🚀 Send Messages", type="primary", width="stretch", disabled=not (confirmed and count)):
-        run_batch(jobs, category["name"], current_user(), attachment, skip_repeats)
+        start_send(jobs, category["name"], attachment, skip_repeats)
         st.session_state["send_no"] = st.session_state.get("send_no", 0) + 1
+        flash("Send started. The status is at the top of the page.")
         st.rerun()
 
 
@@ -1028,14 +1538,14 @@ def page_send() -> None:
 # ═══════════════════════════════════════════════════════════════════════════
 
 def page_history(can_send: bool) -> None:
-    st.header("🕘 History")
-    if can_send:
-        show_last_results()
-    rows = read_table("history")
-    if not rows:
+    c1, c2 = st.columns([5, 1], vertical_alignment="center")
+    c1.header("🕘 History")
+    if c2.button("🔄 Refresh", width="stretch"):
+        history_frame.clear()
+    everything = df = history_frame()
+    if df.empty:
         st.info("Nothing sent yet. Every message you send will be listed here.")
         return
-    df = pd.DataFrame(rows)
 
     c1, c2, c3, c4 = st.columns([2, 2, 2, 3])
     period = c1.selectbox("Period", ["Last 7 days", "Last 30 days", "Last 90 days", "All time"], index=1)
@@ -1078,10 +1588,16 @@ def page_history(can_send: bool) -> None:
             f"{summary.loc[b, 'Date'][:16]}  {summary.loc[b, 'Category']}  "
             f"({summary.loc[b, 'Sent']} sent, {summary.loc[b, 'Failed']} failed)"))
         batch = df[df["batch_id"] == picked]
-        st.dataframe(batch[["name", "channel", "recipient", "status", "detail", "message"]],
+        # Failed ones first, and not too many rows at once: big tables make the app run out of memory.
+        batch = batch.sort_values("status", key=lambda c: c.map({FAILED: 0, SKIPPED: 1, SENT: 2}), kind="stable")
+        st.dataframe(batch[["name", "channel", "recipient", "status", "detail", "message"]].head(MAX_ROWS),
                      width="stretch", hide_index=True)
+        if len(batch) > MAX_ROWS:
+            st.caption(f"Showing {MAX_ROWS} of {len(batch):,}. Use the filters above, or download the full list "
+                       "from All messages.")
 
-        failed = [r for r in rows if r["batch_id"] == picked and r["status"] == FAILED]
+        failed = everything[(everything["batch_id"] == picked)
+                            & (everything["status"] == FAILED)].to_dict("records")
         if failed and can_send:
             att_name = next((r["attachment"] for r in failed if r["attachment"]), "")
             attachment = None
@@ -1091,14 +1607,16 @@ def page_history(can_send: bool) -> None:
                 attachment = (att_name, again.getvalue()) if again else None
             if st.button(f"🔁 Retry {len(failed)} failed", type="primary",
                          disabled=bool(att_name and not attachment)):
-                run_batch([{**r, "skip": ""} for r in failed], failed[0]["category"], current_user(),
-                          attachment, skip_repeats=True)
+                start_send([{**r, "skip": ""} for r in failed], failed[0]["category"], attachment,
+                           skip_repeats=True)
                 st.rerun()
 
     with tab_all:
         view = df.iloc[::-1]
-        st.dataframe(view.drop(columns=["batch_id"]), width="stretch", hide_index=True)
-        st.download_button("⬇️ Download as CSV", view.to_csv(index=False).encode("utf-8-sig"),
+        st.dataframe(view.drop(columns=["batch_id"]).head(MAX_ROWS), width="stretch", hide_index=True)
+        if len(view) > MAX_ROWS:
+            st.caption(f"Showing the latest {MAX_ROWS} of {len(view):,}. The download has all of them.")
+        st.download_button("⬇️ Download as CSV", lambda: view.to_csv(index=False).encode("utf-8-sig"),
                            f"message_history_{stamp()[:10]}.csv", "text/csv", width="stretch")
 
 
@@ -1368,25 +1886,150 @@ def page_admin() -> None:
 # APP SHELL
 # ═══════════════════════════════════════════════════════════════════════════
 
+# A locked laptop or a sleeping tab loses its connection, and the browser comes back as a brand new
+# visitor. Two cookies let the app recognise it again:
+#   pc_browser  a random id, used to find the unsent message this browser was working on
+#   pc_login    who signed in and until when, signed so that it cannot be faked
+
+def browser_id() -> str:
+    if "browser_id" not in st.session_state:
+        found = str(st.context.cookies.get("pc_browser", ""))
+        st.session_state["browser_id"] = found if re.fullmatch(r"[0-9a-f]{32}", found) else secrets.token_hex(16)
+    return st.session_state["browser_id"]
+
+
+@st.cache_data(show_spinner=False)
+def login_key(passcode: str) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", passcode.encode(), b"people-culture-login", 300_000)
+
+
+def make_login(email: str, passcode: str) -> str:
+    text = base64.urlsafe_b64encode(f"{int(time.time()) + KEEP_DAYS * 86400}|{email}".encode()).decode().rstrip("=")
+    return f"{text}.{hmac.new(login_key(passcode), text.encode(), 'sha256').hexdigest()}"
+
+
+def read_login(token: str, passcode: str) -> str:
+    """Return the email inside a valid login cookie, or "". Changing the passcode cancels every login."""
+    text, _, signature = token.partition(".")
+    expected = hmac.new(login_key(passcode), text.encode(), "sha256").hexdigest()
+    if not hmac.compare_digest(signature.encode(), expected.encode()):
+        return ""
+    until, _, email = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode().partition("|")
+    return email if int(until) > time.time() else ""
+
+
+def send_cookies() -> None:
+    """Every value here is made by this app (hex, base64 and dots), so it is safe inside the script."""
+    age = KEEP_DAYS * 86400
+    login = st.session_state.get("login_token", "")
+    lines = [f'set("pc_browser", "{browser_id()}", {age});']
+    if login:
+        lines.append(f'set("pc_login", "{login}", {age});')
+    elif st.session_state.get("signed_out"):
+        lines.append('set("pc_login", "", 0);')
+    st.html("<script>(() => { const set = (k, v, age) => { document.cookie = `${k}=${v}; path=/; max-age=${age}; "
+            "SameSite=Lax` + (location.protocol === 'https:' ? '; Secure' : ''); };"
+            + " ".join(lines) + " })();</script>", unsafe_allow_javascript=True)
+
+
+def draft_path(part: str) -> Path:
+    owner = hashlib.sha256(f"{browser_id()}|{st.session_state.get('login_email', '')}".encode()).hexdigest()[:40]
+    return DATA_DIR / "drafts" / f"{owner}.{part}.json"
+
+
+def save_draft() -> None:
+    """Remember the page, choices and files of an unsent message. Writes only what changed."""
+    ss = st.session_state
+    parts: dict[str, object] = {"form": {k: v for k, v in ss.items()
+                                         if str(k).startswith("draft_") and isinstance(v, (str, bool))}}
+    if not ss.get("signed_in"):
+        parts["form"]["user_email"] = current_user()
+    for slot in ("employees", "attachment"):
+        parts[slot] = ss.get(f"file_{slot}")
+    written = ss.setdefault("written_parts", {})
+    for part, value in parts.items():
+        mark = (value or {}).get("id") if part != "form" else json.dumps(value, sort_keys=True)
+        if part in written and written[part] == mark:
+            continue
+        path = draft_path(part)
+        try:
+            if value is None:
+                path.unlink(missing_ok=True)
+            else:
+                if part != "form":
+                    value = {"name": value["name"], "id": value["id"],
+                             "data": base64.b64encode(value["data"]).decode()}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+                tmp.write_text(json.dumps(value), encoding="utf-8")
+                os.replace(tmp, path)
+            written[part] = mark
+        except OSError as exc:
+            print(f"Could not remember the unsent message: {exc}", flush=True)
+
+
+def restore_draft() -> None:
+    """Once per connection: bring back what this browser was working on."""
+    ss = st.session_state
+    if ss.get("draft_checked"):
+        return
+    ss["draft_checked"] = True
+    folder = DATA_DIR / "drafts"
+    if not folder.exists():
+        return
+    for old in folder.iterdir():
+        try:
+            if time.time() - old.stat().st_mtime > KEEP_DAYS * 86400:
+                old.unlink()
+        except OSError:
+            pass
+    written = ss.setdefault("written_parts", {})
+    for part in ("form", "employees", "attachment"):
+        try:
+            value = json.loads(draft_path(part).read_text(encoding="utf-8"))
+            if part == "form":
+                for k, v in value.items():
+                    ss[k] = v
+            else:
+                ss[f"file_{part}"] = {**value, "data": base64.b64decode(value["data"])}
+                written[part] = value["id"]
+                if part == "employees":
+                    flash("Welcome back. Your list and message are still here.")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"Could not bring back the unsent message: {exc}", flush=True)
+
+
 def sign_in() -> str:
     """Return the user's role. Stops the page until they are signed in (if a passcode is set)."""
+    ss = st.session_state
     admins = {a["email"].lower(): a for a in read_table("admins")}
     passcode = str(get_secret("APP_PASSCODE"))
     if not passcode:
         return "admin"
-    if st.session_state.get("signed_in") and current_user() in admins:
-        return admins[current_user()]["role"]
+    if not ss.get("signed_in") and not ss.get("signed_out"):
+        token = str(st.context.cookies.get("pc_login", ""))
+        email = read_login(token, passcode) if token else ""
+        if email in admins:
+            ss.update(signed_in=True, login_email=email, login_token=token)
+    if ss.get("signed_in") and ss["login_email"] in admins:
+        ss["user_email"] = ss["login_email"]
+        return admins[ss["login_email"]]["role"]
 
     st.title("People & Culture")
     with st.form("sign_in"):
         email = st.text_input("Work email").strip().lower()
         typed = st.text_input("Passcode", type="password")
+        st.caption(f"This browser stays signed in for {KEEP_DAYS} days. On a shared computer, sign out when done.")
         if st.form_submit_button("Sign in", type="primary"):
             if email in admins and hmac.compare_digest(typed.encode(), passcode.encode()):
-                st.session_state.update(signed_in=True, user_email=email)
+                ss.pop("signed_out", None)
+                ss.update(signed_in=True, login_email=email, login_token=make_login(email, passcode))
                 st.rerun()
             time.sleep(1)     # slows down guessing
             st.error("Email or passcode is not right, or this email is not on the admin list.")
+    send_cookies()
     st.stop()
 
 
@@ -1404,7 +2047,9 @@ def main() -> None:
             st.rerun()
         st.stop()
 
+    get_manager()        # also picks up any send that a restart interrupted
     role = sign_in()
+    restore_draft()
     if "flash" in st.session_state:
         st.toast(st.session_state.pop("flash"), icon="✅")
 
@@ -1414,8 +2059,10 @@ def main() -> None:
         st.markdown("### :primary[People & Culture]")
         st.divider()
         pages = ["📤 Send Messages", "🕘 History", "📁 Categories", "⚙️ Settings", "👥 Admin Management"]
-        page = st.radio("Navigation", pages if role == "admin" else ["🕘 History"],
-                        label_visibility="collapsed")
+        allowed = pages if role == "admin" else ["🕘 History"]
+        if st.session_state.get("draft_page") not in allowed:
+            st.session_state["draft_page"] = allowed[0]
+        page = st.radio("Navigation", allowed, key="draft_page", label_visibility="collapsed")
         st.divider()
         s = get_settings()
         dot = lambda ok: "🟢" if ok else "🔴"
@@ -1430,9 +2077,12 @@ def main() -> None:
             st.caption(f"Signed in as {current_user()}")
             if st.button("Sign out"):
                 st.session_state.clear()
+                st.session_state["signed_out"] = True      # also removes the cookie, see send_cookies
                 st.rerun()
         else:
             names = {a["email"]: a["name"] for a in read_table("admins")}
+            if st.session_state.get("user_email") not in names:
+                st.session_state["user_email"] = ""
             st.selectbox("Sending as (shown in History)", [""] + list(names), key="user_email",
                          format_func=lambda e: names.get(e, "Not selected"))
 
@@ -1440,16 +2090,40 @@ def main() -> None:
         st.error("**New categories and history will disappear when this app restarts.** Streamlit Cloud does not "
                  "keep files. Connect a private GitHub repo (steps in SETUP.md) to save them for good.")
 
-    if page == pages[0]:
-        page_send()
-    elif page == pages[1]:
-        page_history(can_send=role == "admin")
-    elif page == pages[2]:
-        page_categories()
-    elif page == pages[3]:
-        page_settings()
-    else:
-        page_admin()
+    # Keep what was filled in on the Send page while another page is open.
+    for key in list(st.session_state):
+        if str(key).startswith("draft_") and key != "draft_page":
+            st.session_state[key] = st.session_state[key]
+    save_draft()
+    send_cookies()
+
+    # A running send saved more history: drop the cached copy so History shows it.
+    saves = [(j.id, j.saves) for j in get_manager().jobs]
+    if st.session_state.get("seen_saves") != saves:
+        st.session_state["seen_saves"] = saves
+        history_frame.clear()
+
+    if role == "admin":
+        show_sends()
+    try:
+        if page == pages[0]:
+            page_send()
+        elif page == pages[1]:
+            page_history(can_send=role == "admin")
+        elif page == pages[2]:
+            page_categories()
+        elif page == pages[3]:
+            page_settings()
+        else:
+            page_admin()
+    except Exception as exc:
+        traceback.print_exc()      # full details go to the app logs
+        where = traceback.extract_tb(exc.__traceback__)[-1]
+        st.error("Something went wrong on this page. Any send that is running is not affected.")
+        st.code(f"{type(exc).__name__}: {exc}\n{Path(where.filename).name}, line {where.lineno}", language=None)
+        if st.button("Try again", key="page_retry"):
+            read_table.clear()
+            st.rerun()
 
 
 if __name__ == "__main__":
